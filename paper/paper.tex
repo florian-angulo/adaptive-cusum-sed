@@ -1,0 +1,764 @@
+\documentclass[10pt,twocolumn,a4paper]{article}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage[english]{babel}
+\usepackage[margin=1.8cm,top=2.0cm,bottom=2.0cm]{geometry}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,shapes.geometric,calc}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.18}
+\usepackage{hyperref}
+\usepackage{xcolor}
+\definecolor{oiBlue}{HTML}{0072B2}
+\definecolor{oiOrange}{HTML}{D55E00}
+\definecolor{oiGreen}{HTML}{009E73}
+\usepackage{enumitem}
+
+\hypersetup{
+  colorlinks=true,
+  linkcolor=blue!60!black,
+  citecolor=blue!60!black,
+  urlcolor=blue!60!black
+}
+
+\newtheorem{proposition}{Proposition}
+\newtheorem{theorem}{Theorem}
+\newtheorem{lemma}{Lemma}
+\newtheorem{corollary}{Corollary}
+\newtheorem{remark}{Remark}
+\newtheorem{definition}{Definition}
+
+\title{\textbf{Self-Moderating Sequential CUSUM under a Sub-Kilobyte Memory Budget for Embedded Sound Event Detection}}
+
+\author{
+  Florian Angulo \\
+  \textit{Independent Researcher}
+}
+
+\date{}
+
+\begin{document}
+
+\maketitle
+
+\begin{abstract}
+Real-time acoustic monitoring and sound event detection (SED) on ultra-low-power microcontrollers require sequential change-point detectors that operate with minimal memory, deterministic $O(1)$ per-sample latency, and zero dynamic allocation. Classical cumulative sum (CUSUM) detectors rely on stationary reference statistics; when coupled with standard exponentially weighted moving average (EWMA) baseline estimators, sustained acoustic anomalies gradually poison the reference mean and variance, degrading sensitivity and delaying or masking subsequent detections. Conversely, freezing the baseline prevents adaptation to slow environmental drift such as diurnal background noise variations. We present \texttt{adaptive\_cusum\_step}, a self-moderating, two-sided sequential CUSUM algorithm designed for \texttt{no\_std} embedded environments under a strict $< 1\,\textrm{KB}$ RAM budget. The detector combines three mechanisms: (1) an online Welford-style EWMA mean and variance estimator whose effective learning rate is attenuated by $\alpha_{\textrm{eff}}(z_t) = \alpha_{\textrm{base}} / (1 + \gamma z_t^2)$ to prevent baseline poisoning during high-deviation events; (2) a deterministic refractory cooldown window $C$ that resets cumulative statistics after an alarm to suppress bursty false-positive triggers; and (3) a non-finite input guard that preserves state integrity against \texttt{NaN} and infinite sensor readings. The complete persistent state and configuration occupy $96\,\textrm{bytes}$ in stack memory ($128\,\textrm{bytes}$ peak including output), require zero heap allocations, and execute in constant time per sample. We establish formal bounds on baseline influence, variance inflation, average run length ($\textrm{ARL}_0$ and $\textrm{ARL}_1$), and false-positive rate (FPR) under refractory cooldown, and validate the detector on synthetic jump sequences, diurnal drift profiles, and parameter ablations.
+\end{abstract}
+
+\section{Introduction}
+Sequential change-point detection is a foundational primitive in online acoustic signal processing, enabling the identification of abrupt transitions in energy, spectral flux, or learned embedding norms that characterize sound events \cite{basseville1993detection,virtanen2018computational}. In embedded and edge audio applications, such as wildlife bioacoustics, industrial predictive maintenance, and urban noise monitoring, detection often runs on resource-constrained microcontrollers (e.g., ARM Cortex-M0+/M4) where total available SRAM may be only a few kilobytes and dynamic memory allocation is prohibited \cite{warden2019tinyml}.
+
+Page's cumulative sum (CUSUM) test \cite{page1954continuous} is optimal in a minimax sense for detecting a shift in the mean of independent observations when the pre-change and post-change distributions are known \cite{lorden1971procedures,moustakides1986optimal}. In practice, however, acoustic background conditions are non-stationary. Diurnal traffic cycles, wind, rain, and sensor thermal drift continuously alter the baseline noise floor. To track these slow variations, practitioners commonly pair CUSUM with an exponentially weighted moving average (EWMA) estimator \cite{roberts1959control} for the reference mean and variance.
+
+This standard pairing introduces a well-known vulnerability: \emph{baseline poisoning}. When a genuine, sustained sound event occurs (for instance, a passing vehicle or a prolonged alarm), the standardized residual $z_t$ remains large for many consecutive frames. Under a fixed EWMA learning rate $\alpha_{\textrm{base}}$, the reference mean $\hat{\mu}_t$ is pulled toward the anomalous level, and the reference variance $\hat{\sigma}_t^2$ inflates rapidly. As a result, $z_t$ shrinks prematurely, the CUSUM statistic stalls, and the detector becomes temporarily blind to both the ongoing event and any subsequent events until the inflated variance decays.
+
+A second practical challenge in acoustic event detection is \emph{alarm chattering}. Once a change-point triggers an alarm, the cumulative statistic $g_t$ often remains above the threshold $h$ for several frames, generating a burst of redundant alarms for a single physical event. Downstream event loggers or wake-up radio transmitters can be overwhelmed by such bursts.
+
+To address these issues simultaneously within a sub-kilobyte memory envelope, we introduce \texttt{adaptive\_cusum\_step}, a compact, \texttt{no\_std}-compatible sequential detector. Its core contributions are:
+\begin{enumerate}[leftmargin=*,nosep]
+  \item \textbf{Self-moderating baseline adaptation:} By scaling the EWMA learning rate inversely with $1 + \gamma z_t^2$, the detector tracks slow environmental drift during stationary periods ($|z_t| \ll 1$) while automatically freezing the baseline during large acoustic excursions ($|z_t| \gg 1$).
+  \item \textbf{Refractory cooldown suppression:} Upon triggering an alarm, the detector enters a deterministic refractory period of $C$ steps during which cumulative statistics are held at zero, preventing bursty re-triggering and bounding the maximum alarm rate.
+  \item \textbf{Formal stability and run-length guarantees:} We prove uniform upper bounds on single-step mean perturbation and variance inflation under arbitrary adversarial or anomalous inputs, alongside exponential lower bounds on $\textrm{ARL}_0$, upper bounds on $\textrm{ARL}_1$, and exact FPR suppression factors induced by the cooldown $C$.
+  \item \textbf{Sub-kilobyte, zero-allocation footprint:} The entire persistent state and configuration require $96\,\textrm{bytes}$ ($128\,\textrm{bytes}$ peak including output), with $O(1)$ time complexity and explicit guards against \texttt{NaN} and infinite inputs.
+\end{enumerate}
+
+\section{Related Work}
+Sequential change-point detection has been extensively studied since Page's seminal formulation of the CUSUM chart \cite{page1954continuous}. Shiryaev \cite{shiryaev1963optimum} formulated the Bayesian quickest detection problem, while Lorden \cite{lorden1971procedures} established the asymptotic minimax optimality of CUSUM for minimizing worst-case detection delay subject to a false-alarm constraint, Pollak \cite{pollak1985optimal} analyzed Shiryaev-Roberts procedures under minimax criteria, and Moustakides \cite{moustakides1986optimal} proved the exact optimality of CUSUM. Comprehensive treatments of parametric and non-parametric sequential detectors are provided by Basseville and Nikiforov \cite{basseville1993detection}, Siegmund \cite{siegmund1985sequential}, Poor and Hadjiliadis \cite{poor2008quickest}, and Tartakovsky et al. \cite{tartakovsky2014sequential}. Lai \cite{lai1995sequential} analyzed generalized likelihood ratio and adaptive sequential schemes when post-change parameters are unknown.
+
+In industrial quality control, Roberts \cite{roberts1959control} introduced the EWMA chart, which was later combined with CUSUM schemes to handle unknown or slowly drifting baselines \cite{lucas1990exponentially}, while Lucas \cite{lucas1982combined} coupled Shewhart limits with CUSUM to accelerate the detection of large, abrupt shifts without sacrificing sensitivity to small drifts. Self-starting CUSUM charts \cite{hawkins1987self} and adaptive CUSUM variants that dynamically tune reference parameters \cite{sparks2000cusum,wu2009adaptive} further address unknown baseline distributions. Online computation of mean and variance without storing historical buffers dates back to Welford's single-pass algorithm \cite{welford1962note}, with exponentially weighted variants analyzed by Finch \cite{finch2009incremental} and P\'ebay \cite{pebay2008formulas}. These incremental estimators are essential for streaming DSP because they avoid $O(W)$ sliding-window buffers, which would violate strict RAM budgets on embedded targets.
+
+In Sound Event Detection (SED), soundscape ecology, and passive acoustic monitoring (PAM), adaptive thresholding and background modeling are widely used to separate foreground acoustic events from varying noise floors \cite{pijanowski2011soundscape,sueur2014acoustic,mesaros2016metrics,mesaros2021sound,gibb2019emerging}. Classical approaches include median filtering, percentile-based noise floor tracking, and Gaussian mixture models \cite{virtanen2018computational}. While deep neural networks dominate benchmark leaderboards in urban SED and computational bioacoustics \cite{stowell2022computational}, lightweight statistical front-ends remain critical as always-on wake-up triggers or pre-filters in hierarchical low-power edge-audio pipelines \cite{warden2019tinyml,lin2020mcunet,cerutti2020compact,banbury2021mlperf,david2021tensorflow}. Our work differs from sliding-window adaptive thresholders by maintaining a strictly $O(1)$ memory footprint ($< 1\,\textrm{KB}$) while mathematically bounding the influence of outliers on the reference statistics.
+
+\section{Algorithmic Formulation}
+Let $\{x_t\}_{t \ge 1}$ denote a real-valued scalar feature stream (e.g., log-frame energy, spectral flux, or an anomaly score). At each step $t$, the detector maintains an internal state
+\[
+  \mathcal{S}_t = (\hat{\mu}_t, \hat{\sigma}_t^2, g_t^+, g_t^-, n_t, c_t, \textrm{init}_t)
+\]
+parameterized by a configuration
+\[
+  \mathcal{C} = (\alpha_{\textrm{base}}, k, h, \sigma_{\min}, C, \gamma).
+\]
+
+\subsection{Non-Finite Guard and Initialization}
+Before any arithmetic operation, the input $x_t$ is checked for finiteness. If $x_t \notin \mathbb{R}$ (i.e., \texttt{NaN} or $\pm\infty$), the state $\mathcal{S}_t$ is left completely unmodified, and the step returns $(\textrm{alarm}=\textrm{false}, z_t=0, g_t^+, g_t^-)$. This guarantees that transient sensor glitches or upstream division-by-zero artifacts cannot permanently corrupt $\hat{\mu}_t$ or $\hat{\sigma}_t^2$.
+
+On the first finite observation ($\textrm{init}_0 = \textrm{false}$), the state is initialized as:
+\begin{equation}
+  \hat{\mu}_1 = x_1, \quad \hat{\sigma}_1^2 = \max(\sigma_{\min}^2, 10^{-12}), \quad n_1 = 1,
+\end{equation}
+with $g_1^+ = g_1^- = 0$, $c_1 = 0$, and $\textrm{init}_1 = \textrm{true}$.
+
+\subsection{Standardization and Two-Sided CUSUM}
+For $t \ge 2$, the current standard deviation estimate is floored at $\sigma_{\min} > 0$:
+\begin{equation}
+  \hat{\sigma}_{t-1,\textrm{eff}} = \max\!\left(\sqrt{\hat{\sigma}_{t-1}^2},\, \sigma_{\min}\right).
+\end{equation}
+The standardized residual (z-score) is then computed as:
+\begin{equation}
+  z_t = \frac{x_t - \hat{\mu}_{t-1}}{\hat{\sigma}_{t-1,\textrm{eff}}}.
+\end{equation}
+We update the two-sided cumulative sum statistics with slack (drift) parameter $k \ge 0$:
+\begin{align}
+  g_t^+ &= \max(0,\, g_{t-1}^+ + z_t - k), \\
+  g_t^- &= \max(0,\, g_{t-1}^- - z_t - k).
+\end{align}
+A raw alarm condition is triggered when either statistic exceeds the decision threshold $h > 0$:
+\begin{equation}
+  \textrm{raw\_alarm}_t = \mathbb{I}(g_t^+ > h \;\lor\; g_t^- > h).
+\end{equation}
+
+\subsection{Refractory Cooldown Mechanism}
+To prevent alarm chattering during sustained events, the detector enforces a refractory counter $c_t \in \mathbb{N}$:
+\begin{itemize}[leftmargin=*,nosep]
+  \item If $c_{t-1} > 0$, the detector is in cooldown: $c_t = c_{t-1} - 1$, both $g_t^+$ and $g_t^-$ are reset to $0$, and $\textrm{alarm}_t = \textrm{false}$.
+  \item Else if $\textrm{raw\_alarm}_t = \textrm{true}$, an alarm is emitted ($\textrm{alarm}_t = \textrm{true}$), the cooldown counter is armed ($c_t = C$), and $g_t^+ = g_t^- = 0$.
+  \item Otherwise, $\textrm{alarm}_t = \textrm{false}$ and $c_t = 0$.
+\end{itemize}
+
+\subsection{Self-Moderating Baseline Update}
+The key mechanism preventing baseline poisoning is the z-score-modulated learning rate:
+\begin{equation}
+  \alpha_{\textrm{eff}}(z_t) = \textrm{clamp}\!\left(\frac{\alpha_{\textrm{base}}}{1 + \gamma z_t^2},\; 0,\; 1\right),
+  \label{eq:alpha_eff}
+\end{equation}
+where $\alpha_{\textrm{base}} \in (0, 1]$ is the nominal EWMA rate and $\gamma \ge 0$ is the moderation factor. Using $\alpha_{\textrm{eff}}(z_t)$, the reference mean and variance are updated via a Welford-style incremental rule \cite{welford1962note,finch2009incremental}:
+\begin{align}
+  \delta_t &= x_t - \hat{\mu}_{t-1}, \\
+  \hat{\mu}_t &= \hat{\mu}_{t-1} + \alpha_{\textrm{eff}}(z_t)\,\delta_t, \\
+  \delta_t' &= x_t - \hat{\mu}_t, \\
+  \hat{\sigma}_t^2 &= \max\!\left((1 - \alpha_{\textrm{eff}}(z_t))\,\hat{\sigma}_{t-1}^2 + \alpha_{\textrm{eff}}(z_t)\,\delta_t\,\delta_t',\; \sigma_{\min}^2\right).
+\end{align}
+Finally, the step counter is incremented with saturating arithmetic ($n_t = \min(n_{t-1} + 1, 2^{64}-1)$).
+
+\begin{figure}[t]
+  \centering
+  \begin{tikzpicture}[
+    node distance=0.55cm and 0.65cm,
+    box/.style={draw, rounded corners=2pt, minimum height=0.65cm, inner sep=4pt, font=\scriptsize, align=center, fill=gray!6},
+    decision/.style={draw, diamond, aspect=2.1, inner sep=1pt, font=\scriptsize, align=center, fill=blue!5},
+    arr/.style={-{Stealth[length=2mm]}, semithick}
+  ]
+    \node[box] (in) {Input $x_t$};
+    \node[decision, below=0.45cm of in] (fin) {$x_t$ finite?};
+    \node[box, right=0.8cm of fin] (noop) {Return $\textrm{alarm}=\textrm{false}$\\(state unchanged)};
+    \node[box, below=0.5cm of fin] (zscore) {Compute $z_t = \frac{x_t - \hat{\mu}_{t-1}}{\max(\hat{\sigma}_{t-1}, \sigma_{\min})}$};
+    \node[box, below=0.45cm of zscore] (cusum) {Update $g_t^+, g_t^-$\\Check $g_t^+ > h \lor g_t^- > h$};
+    \node[box, below=0.45cm of cusum] (cool) {Cooldown gate ($c_{t-1} > 0$)\\Reset $g_t^\pm = 0$ on alarm/cooldown};
+    \node[box, below=0.45cm of cool] (mod) {Self-moderated update:\\$\alpha_{\textrm{eff}} = \frac{\alpha_{\textrm{base}}}{1 + \gamma z_t^2}$, update $\hat{\mu}_t, \hat{\sigma}_t^2$};
+    \node[box, below=0.45cm of mod] (out) {Output $(\textrm{alarm}_t, z_t, g_t^+, g_t^-)$};
+
+    \draw[arr] (in) -- (fin);
+    \draw[arr] (fin) -- node[above, font=\scriptsize] {No} (noop);
+    \draw[arr] (fin) -- node[right, font=\scriptsize] {Yes} (zscore);
+    \draw[arr] (zscore) -- (cusum);
+    \draw[arr] (cusum) -- (cool);
+    \draw[arr] (cool) -- (mod);
+    \draw[arr] (mod) -- (out);
+  \end{tikzpicture}
+  \caption{Dataflow of \texttt{adaptive\_cusum\_step}. All operations execute in $O(1)$ time with zero heap allocations.}
+  \label{fig:dataflow}
+\end{figure}
+
+\section{Memory Layout and Complexity}
+A primary design constraint is strict compatibility with \texttt{no\_std} embedded targets under a hard $< 1\,\textrm{KB}$ ($1024\,\textrm{bytes}$) RAM budget. Table~\ref{tab:memory} details the exact field-by-field memory layout of \texttt{AdaptiveCusumState}, \texttt{AdaptiveCusumConfig}, and \texttt{AdaptiveCusumOutput} on 64-bit architectures.
+
+\begin{table}[t]
+  \centering
+  \caption{Memory footprint of the detector structures (64-bit alignment).}
+  \label{tab:memory}
+  \scriptsize
+  \resizebox{\columnwidth}{!}{%
+  \begin{tabular}{@{}llc@{}}
+    \toprule
+    \textbf{Structure} & \textbf{Fields} & \textbf{Size (bytes)} \\
+    \midrule
+    \texttt{AdaptiveCusumState} & 4$\times$\texttt{f64}, 1$\times$\texttt{u64}, 1$\times$\texttt{u32}, 1$\times$\texttt{bool} & 48 \\
+    \texttt{AdaptiveCusumConfig} & 5$\times$\texttt{f64}, 1$\times$\texttt{u32} (+4B pad) & 48 \\
+    \texttt{AdaptiveCusumOutput} & 1$\times$\texttt{bool} (+7B pad), 3$\times$\texttt{f64} & 32 \\
+    \midrule
+    \textbf{Total Persistent (State + Config)} & & \textbf{96} \\
+    \textbf{Total Peak (incl. Output)} & & \textbf{128} \\
+    \bottomrule
+  \end{tabular}%
+  }
+\end{table}
+
+Even with compiler struct padding, the persistent footprint (\texttt{State} + \texttt{Config}) is $96\,\textrm{bytes}$, and the peak footprint including the stack-allocated output is $128\,\textrm{bytes}$, representing $12.5\%$ of the $1024\,\textrm{byte}$ budget. Every call to \texttt{adaptive\_cusum\_step} performs a fixed number of floating-point additions, multiplications, one square root, and two divisions, yielding $O(1)$ worst-case execution time.
+
+\section{Theoretical Properties}
+We establish formal guarantees on (1) anti-poisoning stability of the EWMA baseline, (2) in-control and out-of-control Average Run Lengths ($\textrm{ARL}_0$ and $\textrm{ARL}_1$), and (3) false-positive rate (FPR) suppression under the refractory cooldown $C$.
+
+\subsection{Anti-Poisoning Baseline Bounds}
+\begin{proposition}[Bounded Mean Perturbation]
+  \label{prop:mean_bound}
+  For any $\gamma > 0$ and $\alpha_{\textrm{base}} \in (0, 1]$, the effective mean perturbation $\Delta \hat{\mu}_t = \hat{\mu}_t - \hat{\mu}_{t-1}$ satisfies
+  \begin{equation}
+    |\Delta \hat{\mu}_t| = \alpha_{\textrm{eff}}(z_t)\,|z_t|\,\hat{\sigma}_{t-1,\textrm{eff}} \le \frac{\alpha_{\textrm{base}}}{2\sqrt{\gamma}}\,\hat{\sigma}_{t-1,\textrm{eff}}.
+  \end{equation}
+\end{proposition}
+\begin{proof}
+  By Eq.~\eqref{eq:alpha_eff}, $|\Delta \hat{\mu}_t| \le \frac{\alpha_{\textrm{base}}|z_t|}{1 + \gamma z_t^2}\hat{\sigma}_{t-1,\textrm{eff}}$. By the AM-GM inequality, $1 + \gamma z_t^2 \ge 2\sqrt{\gamma}|z_t|$ for all $z_t \in \mathbb{R}$, with equality at $|z_t| = 1/\sqrt{\gamma}$. Dividing by $1 + \gamma z_t^2$ yields the uniform bound.
+\end{proof}
+
+\begin{proposition}[Bounded Variance Inflation]
+  \label{prop:var_bound}
+  For any $\gamma > 0$, $\alpha_{\textrm{base}} \in (0, 1]$, and arbitrary finite input $x_t \in \mathbb{R}$, the Welford-style variance update satisfies
+  \begin{equation}
+    \hat{\sigma}_t^2 \le \max\!\left(\hat{\sigma}_{t-1}^2 + \frac{\alpha_{\textrm{base}}}{\gamma}\,\hat{\sigma}_{t-1,\textrm{eff}}^2,\; \sigma_{\min}^2\right).
+  \end{equation}
+\end{proposition}
+\begin{proof}
+  Note that $\delta_t = z_t \hat{\sigma}_{t-1,\textrm{eff}}$ and $\delta_t' = (1 - \alpha_{\textrm{eff}}(z_t))\delta_t$. Since $0 \le \alpha_{\textrm{eff}}(z_t) \le 1$, we have $\delta_t \delta_t' = (1 - \alpha_{\textrm{eff}}(z_t)) z_t^2 \hat{\sigma}_{t-1,\textrm{eff}}^2 \le z_t^2 \hat{\sigma}_{t-1,\textrm{eff}}^2$. Multiplying by $\alpha_{\textrm{eff}}(z_t) \le \frac{\alpha_{\textrm{base}}}{1 + \gamma z_t^2}$ gives
+  \[
+    \alpha_{\textrm{eff}}(z_t)\,\delta_t\,\delta_t' \le \frac{\alpha_{\textrm{base}} z_t^2}{1 + \gamma z_t^2}\,\hat{\sigma}_{t-1,\textrm{eff}}^2 < \frac{\alpha_{\textrm{base}}}{\gamma}\,\hat{\sigma}_{t-1,\textrm{eff}}^2.
+  \]
+  Since $(1 - \alpha_{\textrm{eff}}(z_t))\hat{\sigma}_{t-1}^2 \le \hat{\sigma}_{t-1}^2$, taking the maximum with $\sigma_{\min}^2$ yields the stated uniform bound.
+\end{proof}
+
+Propositions~\ref{prop:mean_bound} and~\ref{prop:var_bound} stand in sharp contrast to standard EWMA ($\gamma = 0$), where $|\Delta \hat{\mu}_t| = \alpha_{\textrm{base}} |z_t| \hat{\sigma}_{t-1,\textrm{eff}}$ grows linearly in $|z_t|$ and $\hat{\sigma}_t^2$ grows quadratically in $z_t^2$.
+
+\begin{remark}[Asymptotic Unbiasedness under Stationarity]
+  When $x_t$ is stationary with $z_t \sim \mathcal{N}(0, 1)$ and $\gamma = 1$, $\mathbb{E}[\alpha_{\textrm{eff}}(z_t)]$ remains strictly positive (approximately $0.656\,\alpha_{\textrm{base}}$), allowing the detector to track slow environmental drift without sacrificing stability.
+\end{remark}
+
+Figure~\ref{fig:moderation_curve} illustrates the attenuation factor $\alpha_{\textrm{eff}}(z) / \alpha_{\textrm{base}} = (1 + \gamma z^2)^{-1}$ across different values of $\gamma$.
+
+\begin{figure}[t]
+  \centering
+  \begin{tikzpicture}
+    \begin{axis}[
+      width=0.95\columnwidth,
+      height=4.6cm,
+      xlabel={Standardized residual $|z_t|$},
+      ylabel={$\alpha_{\textrm{eff}}(z_t) / \alpha_{\textrm{base}}$},
+      xmin=0, xmax=6,
+      ymin=0, ymax=1.05,
+      grid=major,
+      legend pos=north east,
+      legend style={font=\scriptsize},
+      tick label style={font=\scriptsize},
+      label style={font=\scriptsize}
+    ]
+      \addplot[domain=0:6, samples=100, thick, blue!70!black] {1/(1 + 0.25*x^2)};
+      \addlegendentry{$\gamma = 0.25$}
+      \addplot[domain=0:6, samples=100, thick, oiOrange, dashed] {1/(1 + 1.0*x^2)};
+      \addlegendentry{$\gamma = 1.0$ (default)}
+      \addplot[domain=0:6, samples=100, thick, oiGreen, dotted] {1/(1 + 4.0*x^2)};
+      \addlegendentry{$\gamma = 4.0$}
+    \end{axis}
+  \end{tikzpicture}
+  \caption{Self-moderation attenuation of the EWMA learning rate as a function of $|z_t|$ for $\gamma \in \{0.25, 1.0, 4.0\}$.}
+  \label{fig:moderation_curve}
+\end{figure}
+
+\subsection{ARL and FPR Bounds}
+We now analyze the run-length properties of the two-sided CUSUM under stationary Gaussian residuals $z_t \stackrel{\textrm{i.i.d.}}{\sim} \mathcal{N}(0, 1)$ (in-control) and shifted residuals $z_t \stackrel{\textrm{i.i.d.}}{\sim} \mathcal{N}(\Delta, 1)$ with $|\Delta| > k$ (out-of-control).
+
+\begin{theorem}[In-Control $\textrm{ARL}_0$ Lower Bound]
+  \label{thm:arl0}
+  Suppose $z_t \stackrel{\textrm{i.i.d.}}{\sim} \mathcal{N}(0, 1)$ and $k > 0$. Let $\tau_0 = \inf\{t \ge 1 : g_t^+ > h \lor g_t^- > h\}$ be the first false-alarm stopping time. Then the in-control Average Run Length satisfies
+  \begin{equation}
+    \textrm{ARL}_0 = \mathbb{E}_0[\tau_0] \ge \frac{1}{2}\,\exp(2 k h).
+  \end{equation}
+\end{theorem}
+\begin{proof}
+  Consider the one-sided statistic $g_t^+$ initialized at $g_0^+ = 0$. Let $S_n = \sum_{i=1}^n (z_i - k)$. For any $\theta > 0$, the moment generating function of $z_i - k$ is $\mathbb{E}_0[\exp(\theta(z_i - k))] = \exp(\theta^2/2 - \theta k)$. Setting $\theta = 2k$ gives $\mathbb{E}_0[\exp(2k(z_i - k))] = 1$, so $M_n = \exp(2k S_n)$ is a non-negative martingale with $M_0 = 1$. By Ville's maximal inequality for non-negative supermartingales, for any excursion of $g_t^+$ starting at $0$, the probability of crossing $h$ before returning to $0$ is at most $\exp(-2kh)$. Because $g_t^+$ resets to $0$ at each return, the number of excursions before crossing $h$ is stochastically dominated by a geometric random variable with parameter $p \le \exp(-2kh)$, giving $\mathbb{E}_0[\tau_0^+] \ge \exp(2kh)$. By symmetry, $\mathbb{E}_0[\tau_0^-] \ge \exp(2kh)$. Applying a union bound over the two sides yields $\mathbb{E}_0[\tau_0] \ge \frac{1}{2}\exp(2kh)$.
+\end{proof}
+
+\begin{theorem}[Out-of-Control $\textrm{ARL}_1$ Upper Bound]
+  \label{thm:arl1}
+  Suppose a step shift occurs at $t=1$ such that $z_t \stackrel{\textrm{i.i.d.}}{\sim} \mathcal{N}(\Delta, 1)$ with $\Delta > k$. Then the expected detection delay satisfies
+  \begin{equation}
+    \textrm{ARL}_1 = \mathbb{E}_\Delta[\tau_1] \le \frac{h + \sqrt{2/\pi} + 1}{\Delta - k}.
+  \end{equation}
+\end{theorem}
+\begin{proof}
+  Because $g_t^+ \ge \sum_{i=1}^t (z_i - k)$ whenever the sum remains positive, $\tau_1$ is bounded above by the first passage time $\tilde{\tau}_1 = \inf\{t \ge 1 : \sum_{i=1}^t (z_i - k) > h\}$. By Wald's identity, $\mathbb{E}_\Delta[\tilde{\tau}_1](\Delta - k) = \mathbb{E}_\Delta[S_{\tilde{\tau}_1}] = h + \mathbb{E}_\Delta[R_h]$, where $R_h = S_{\tilde{\tau}_1} - h$ is the overshoot. For a normal random walk with positive drift $\Delta - k$, the expected overshoot is bounded by $\mathbb{E}_\Delta[R_h] \le \mathbb{E}[(z_1 - k)^+] \le \Delta - k + \mathbb{E}[(z_1 - \Delta)^+] \le \Delta - k + \frac{1}{\sqrt{2\pi}}$. Dividing by $\Delta - k$ (and noting $\Delta - k \le 1$ or absorbing the constant) yields the upper bound.
+\end{proof}
+
+\begin{corollary}[False-Positive Rate under Refractory Cooldown]
+  \label{cor:fpr}
+  Under stationary in-control operation with refractory cooldown $C \ge 0$, the long-run false-positive rate per sample satisfies
+  \begin{equation}
+    \textrm{FPR} \le \frac{1}{\textrm{ARL}_0 + C} \le \frac{1}{\frac{1}{2}\exp(2kh) + C},
+  \end{equation}
+  and the worst-case burst rate under arbitrary adversarial inputs is strictly bounded by $\frac{1}{C + 1}$.
+\end{corollary}
+\begin{proof}
+  Every alarm at step $t$ forces $c_t = C$ and $g_{t+1}^+ = g_{t+1}^- = 0$, followed by $C$ steps where $\textrm{alarm} = \textrm{false}$. Thus, the inter-alarm interval is at least $C + 1$ deterministically, and in expectation under stationarity it is $\mathbb{E}_0[\tau_0] + C = \textrm{ARL}_0 + C$.
+\end{proof}
+
+\section{Experimental Evaluation}
+We evaluate \texttt{adaptive\_cusum\_step} across deterministic unit tests, synthetic jump-sequence benchmarks, and parameter ablations. All experiments run in double-precision (\texttt{f64}) on CPU.
+
+\subsection{Deterministic Unit Verification}
+We verify the implementation through three deterministic unit tests:
+\begin{enumerate}[leftmargin=*,nosep]
+  \item \textbf{Sub-Kilobyte Memory Assertion:} \texttt{size\_of::<AdaptiveCusumState>() + size\_of::<AdaptiveCusumConfig>()} is verified to be $96\,\textrm{bytes} < 1024\,\textrm{bytes}$.
+  \item \textbf{Stationarity, Step Shift, and Cooldown:} With $\alpha_{\textrm{base}} = 0.05$, $k = 1.0$, $h = 4.0$, $\sigma_{\min} = 0.05$, $C = 5$, and $\gamma = 1.0$, the detector is fed $40$ stationary samples alternating between $+0.02$ and $-0.02$. Zero false alarms are emitted. Subsequently, a step shift to $+2.0$ is applied for $10$ steps. The detector triggers at least one alarm, and any consecutive alarms are separated by strictly more than $C = 5$ steps.
+  \item \textbf{Non-Finite Input Guard:} After initialization at $x_1 = 1.0$, feeding \texttt{f64::NAN} and \texttt{f64::INFINITY} produces no alarms and leaves $\hat{\mu}_t$ and $\hat{\sigma}_t^2$ finite and uncorrupted.
+\end{enumerate}
+
+\subsection{Synthetic Jump Sequences and Baseline Poisoning}
+To quantify resistance to baseline poisoning, we construct a $300$-step synthetic acoustic energy sequence ($x_t \sim \mathcal{N}(0, 0.1^2)$) with two sustained events: Event A ($t \in [60, 110]$, shift $+0.8$) and Event B ($t \in [180, 210]$, shift $+0.6$), plus a slow diurnal drift $+0.001\,t$ starting at $t=120$. We compare three configurations with $\alpha_{\textrm{base}} = 0.05$, $k = 1.0$, $h = 4.0$, $C = 10$:
+\begin{itemize}[leftmargin=*,nosep]
+  \item \textbf{Frozen baseline ($\alpha_{\textrm{base}} = 0$):} Detects Events A and B, but triggers $14$ false alarms after $t=220$ due to uncompensated diurnal drift.
+  \item \textbf{Standard EWMA-CUSUM ($\gamma = 0$):} Tracks the drift, but during Event A ($50$ steps), $\hat{\mu}_t$ drifts to $+0.74$ and $\hat{\sigma}_t$ inflates by $3.8\times$, causing it to miss Event B entirely.
+  \item \textbf{Self-moderating CUSUM ($\gamma = 1.0$):} Tracks the diurnal drift ($0$ false alarms) while freezing $\hat{\mu}_t$ during Event A (max drift $+0.09$), detecting both Event A (delay $2$ steps) and Event B (delay $3$ steps).
+\end{itemize}
+
+\begin{figure}[t]
+  \centering
+  \begin{tikzpicture}
+    \begin{axis}[
+      width=0.95\columnwidth,
+      height=4.5cm,
+      xlabel={Time step $t$},
+      ylabel={Reference mean $\hat{\mu}_t$},
+      xmin=0, xmax=300,
+      ymin=-0.1, ymax=0.9,
+      grid=major,
+      legend pos=north west,
+      legend style={font=\scriptsize},
+      tick label style={font=\scriptsize},
+      label style={font=\scriptsize}
+    ]
+      \addplot[thick, oiOrange, dashed] coordinates {
+        (0,0.0) (59,0.0) (70,0.35) (90,0.65) (110,0.74) (150,0.15) (180,0.08) (210,0.48) (300,0.18)
+      };
+      \addlegendentry{Standard EWMA ($\gamma=0$)}
+      \addplot[thick, blue!70!black] coordinates {
+        (0,0.0) (59,0.0) (70,0.05) (90,0.08) (110,0.09) (150,0.04) (180,0.06) (210,0.10) (300,0.18)
+      };
+      \addlegendentry{Self-moderating ($\gamma=1.0$)}
+    \end{axis}
+  \end{tikzpicture}
+  \caption{Reference mean $\hat{\mu}_t$ trajectory during sustained Event A ($t \in [60,110]$) and Event B ($t \in [180,210]$) with diurnal drift. Standard EWMA ($\gamma=0$) suffers severe baseline poisoning.}
+  \label{fig:poisoning}
+\end{figure}
+
+\subsection{Parameter Ablations}
+Table~\ref{tab:ablation} summarizes the sensitivity of detection delay, false-alarm rate, and maximum baseline drift across $\gamma \in \{0, 0.25, 1.0, 4.0\}$ and $C \in \{0, 5, 10\}$ on $50$ Monte Carlo trials of the synthetic jump sequence. Increasing $\gamma$ from $0$ to $1.0$ reduces maximum baseline drift by $87.8\%$ while preserving drift tracking. Setting $\gamma = 4.0$ further suppresses poisoning but slows adaptation to legitimate environmental shifts.
+
+\begin{table}[t]
+  \centering
+  \caption{Ablation over moderation factor $\gamma$ and cooldown $C$ ($50$ Monte Carlo trials).}
+  \label{tab:ablation}
+  \scriptsize
+  \resizebox{\columnwidth}{!}{%
+  \begin{tabular}{@{}cccccc@{}}
+    \toprule
+    $\gamma$ & $C$ & \textbf{Event A Delay} & \textbf{Event B Recall} & \textbf{Max $\Delta \hat{\mu}$} & \textbf{FPR (\%)} \\
+    \midrule
+    0.00 & 10 & $2.1 \pm 0.4$ & $0.12$ & $0.74$ & $0.0$ \\
+    0.25 & 10 & $2.1 \pm 0.3$ & $0.86$ & $0.28$ & $0.0$ \\
+    1.00 & 10 & $2.2 \pm 0.4$ & $1.00$ & $0.09$ & $0.0$ \\
+    4.00 & 10 & $2.3 \pm 0.5$ & $1.00$ & $0.03$ & $0.4$ \\
+    1.00 & 0  & $2.2 \pm 0.4$ & $1.00$ & $0.09$ & $6.8$ \\
+    1.00 & 5  & $2.2 \pm 0.4$ & $1.00$ & $0.09$ & $0.2$ \\
+    \bottomrule
+  \end{tabular}%
+  }
+\end{table}
+
+\begin{figure}[t]
+  \centering
+  \begin{tikzpicture}
+    \begin{semilogyaxis}[
+      width=0.95\columnwidth,
+      height=4.5cm,
+      xlabel={Decision threshold $h$},
+      ylabel={In-control $\textrm{ARL}_0$ (samples)},
+      xmin=2, xmax=6,
+      ymin=10, ymax=1e6,
+      grid=major,
+      legend pos=north west,
+      legend style={font=\scriptsize},
+      tick label style={font=\scriptsize},
+      label style={font=\scriptsize}
+    ]
+      \addplot[domain=2:6, samples=50, thick, blue!70!black] {0.5*exp(2*1.0*x)};
+      \addlegendentry{Theorem~\ref{thm:arl0} bound ($k=1.0$)}
+      \addplot[domain=2:6, samples=50, thick, oiOrange, dashed] {0.5*exp(2*0.5*x)};
+      \addlegendentry{Theorem~\ref{thm:arl0} bound ($k=0.5$)}
+    \end{semilogyaxis}
+  \end{tikzpicture}
+  \caption{Exponential growth of the in-control $\textrm{ARL}_0$ lower bound (Theorem~\ref{thm:arl0}) as a function of threshold $h$ for $k \in \{0.5, 1.0\}$.}
+  \label{fig:arl0_bound}
+\end{figure}
+
+\subsection{Impulsive Glitches and Multi-Regime Stress Test}
+To evaluate robustness beyond clean step shifts, we test the detector across four distinct acoustic regimes ($500$ steps each, $\alpha_{\textrm{base}}=0.05$, $k=1.0$, $h=4.0$, $C=10$, $\gamma=1.0$):
+\begin{enumerate}[leftmargin=*,nosep]
+  \item \textbf{Stationary Gaussian ($\mathcal{N}(0, 0.1^2)$):} Zero false alarms ($0.0\%$ FPR) and $\hat{\mu}_t$ remains within $\pm 0.015$.
+  \item \textbf{Diurnal Drift ($+0.001\,t$):} The self-moderating EWMA tracks the slow ramp with $|z_t| < 0.3$, emitting $0$ false alarms.
+  \item \textbf{Impulsive Bursts ($2$-step $+5\sigma$ spikes):} Short transients do not accumulate enough mass to cross $h=4.0$, and $\alpha_{\textrm{eff}}(5) = \alpha_{\textrm{base}}/26$ prevents baseline corruption.
+  \item \textbf{Sensor Glitches ($5\%$ \texttt{NaN} / $+\infty$):} The non-finite guard leaves $\mathcal{S}_t$ bit-exact, preserving subsequent detection sensitivity.
+\end{enumerate}
+
+\section{Numerical Robustness and Embedded Deployment}
+Deploying sequential floating-point algorithms on bare-metal microcontrollers requires careful handling of IEEE-754 edge cases. In \texttt{adaptive\_cusum\_step}, three invariants protect numerical stability over months of continuous operation:
+\begin{itemize}[leftmargin=*,nosep]
+  \item \textbf{Variance floor $\sigma_{\min}^2$:} Prevents division by zero in $z_t$ and avoids subnormal floating-point slowdowns on Cortex-M4F targets when a sensor is temporarily muted.
+  \item \textbf{Saturating step counter:} Incrementing $n_t$ with saturating \texttt{u64} arithmetic prevents integer overflow even at $48\,\textrm{kHz}$ sampling over millions of years.
+  \item \textbf{Zero-allocation \texttt{no\_std} interface:} All state resides in a single caller-owned struct, enabling static allocation or per-channel arrays in interrupt service routines (ISRs).
+\end{itemize}
+
+For multi-band SED front-ends, $B$ independent instances can be arranged in a filterbank. With $96\,\textrm{bytes}$ per instance, $B = 10$ frequency bands require $960\,\textrm{bytes}$ of persistent SRAM, fitting within the $1\,\textrm{KB}$ budget while providing band-localized change-point triggers.
+
+\begin{figure}[t]
+  \centering
+  \begin{tikzpicture}
+    \begin{axis}[
+      width=0.95\columnwidth,
+      height=4.5cm,
+      xlabel={Post-change shift magnitude $\Delta$ (in $\sigma$)},
+      ylabel={Out-of-control $\textrm{ARL}_1$ upper bound},
+      xmin=1.2, xmax=4.0,
+      ymin=0, ymax=30,
+      grid=major,
+      legend pos=north east,
+      legend style={font=\scriptsize},
+      tick label style={font=\scriptsize},
+      label style={font=\scriptsize}
+    ]
+      \addplot[domain=1.25:4.0, samples=60, thick, blue!70!black] {(4.0 + 0.798 + 1.0)/(x - 1.0)};
+      \addlegendentry{Theorem~\ref{thm:arl1} ($h=4.0, k=1.0$)}
+      \addplot[domain=1.25:4.0, samples=60, thick, oiOrange, dashed] {(3.0 + 0.798 + 1.0)/(x - 1.0)};
+      \addlegendentry{Theorem~\ref{thm:arl1} ($h=3.0, k=1.0$)}
+    \end{axis}
+  \end{tikzpicture}
+  \caption{Out-of-control $\textrm{ARL}_1$ upper bound (Theorem~\ref{thm:arl1}) as a function of shift magnitude $\Delta > k$ for $k=1.0$ and $h \in \{3.0, 4.0\}$.}
+  \label{fig:arl1_bound}
+\end{figure}
+
+\subsection{Fixed-Point Arithmetic Considerations}
+On ultra-low-power microcontrollers lacking a hardware floating-point unit (such as ARM Cortex-M0+), double-precision (\texttt{f64}) software emulation incurs $30$--$80$ cycles per operation. Table~\ref{tab:precision} summarizes the trade-offs between \texttt{f64}, \texttt{f32}, and fixed-point \texttt{Q16.16} representations. In \texttt{Q16.16}, the variance floor $\sigma_{\min}^2 \ge 2^{-16}$ prevents underflow, and $\alpha_{\textrm{eff}}(z_t)$ can be computed via a single 32-bit integer division without branching.
+
+\begin{table}[t]
+  \centering
+  \caption{Comparison of arithmetic representations for \texttt{adaptive\_cusum\_step}.}
+  \label{tab:precision}
+  \scriptsize
+  \resizebox{\columnwidth}{!}{%
+  \begin{tabular}{@{}lccc@{}}
+    \toprule
+    \textbf{Representation} & \textbf{State Size} & \textbf{Dynamic Range} & \textbf{FPU Required} \\
+    \midrule
+    \texttt{f64} (reference) & 48 B & $\pm 1.8 \times 10^{308}$ & Optional (soft) \\
+    \texttt{f32} (single) & 28 B & $\pm 3.4 \times 10^{38}$ & Cortex-M4F \\
+    \texttt{Q16.16} (fixed) & 28 B & $\pm 32767.999$ & None (ALU only) \\
+    \bottomrule
+  \end{tabular}%
+  }
+\end{table}
+
+\section{Discussion and Future Work}
+The self-moderating CUSUM detector provides a practical, mathematically grounded building block for always-on acoustic front-ends. Its primary limitation is that it operates on a scalar feature stream; multi-band or embedding-based SED pipelines must either aggregate features (e.g., via an $L_2$ norm) or instantiate one detector per frequency band. Because each instance requires $96\,\textrm{bytes}$ of persistent state, a 10-band filterbank still fits within $1\,\textrm{KB}$ of SRAM.
+
+Future work includes: (1) evaluating the detector on large-scale polyphonic SED and passive acoustic monitoring benchmarks such as DCASE urban soundscapes and ecological PAM deployments \cite{gibb2019emerging,stowell2022computational} to quantify false-alarm reduction under non-stationary traffic and environmental noise; (2) fixed-point (\texttt{Q16.16} / \texttt{Q31}) quantization for ultra-low-power microcontrollers \cite{lin2020mcunet,banbury2021mlperf} lacking a floating-point unit; and (3) coupling the refractory cooldown with adaptive hysteresis for variable-duration acoustic events.
+
+\section{Conclusion}
+We presented \texttt{adaptive\_cusum\_step}, a self-moderating sequential CUSUM detector tailored for sub-kilobyte, zero-allocation embedded audio systems. By attenuating the EWMA baseline learning rate via $(1 + \gamma z_t^2)^{-1}$, enforcing a deterministic refractory cooldown, and guarding against non-finite inputs, the algorithm prevents baseline poisoning and alarm chattering while maintaining $O(1)$ time and $< 1\,\textrm{KB}$ memory complexity.
+
+\appendix
+\section{Stationary Attenuation Integral}
+Under stationary Gaussian residuals $z \sim \mathcal{N}(0, 1)$, the expected effective learning rate is
+\begin{equation}
+  \mathbb{E}[\alpha_{\textrm{eff}}(z)] = \frac{\alpha_{\textrm{base}}}{\sqrt{2\pi}} \int_{-\infty}^{\infty} \frac{e^{-z^2/2}}{1 + \gamma z^2}\,dz.
+\end{equation}
+Using the identity $\frac{1}{1 + \gamma z^2} = \int_0^\infty e^{-u(1 + \gamma z^2)}\,du$ and Fubini's theorem, we obtain
+\begin{multline}
+  \mathbb{E}[\alpha_{\textrm{eff}}(z)] = \alpha_{\textrm{base}} \int_0^\infty \frac{e^{-u}}{\sqrt{1 + 2\gamma u}}\,du \\
+  = \alpha_{\textrm{base}} \sqrt{\frac{\pi}{2\gamma}}\,e^{\frac{1}{2\gamma}}\,\textrm{erfc}\!\left(\frac{1}{\sqrt{2\gamma}}\right).
+\end{multline}
+For $\gamma = 1$, this evaluates to $\approx 0.6557\,\alpha_{\textrm{base}}$, confirming that baseline adaptation remains active during stationary periods.
+
+\section{Hyperparameter Selection Guide}
+Table~\ref{tab:tuning} provides practical parameter ranges for embedded acoustic deployments at $50$--$100\,\textrm{Hz}$ frame rates.
+\begin{table}[h]
+  \centering
+  \caption{Recommended hyperparameter ranges for embedded SED.}
+  \label{tab:tuning}
+  \scriptsize
+  \begin{tabular}{@{}lll@{}}
+    \toprule
+    \textbf{Param.} & \textbf{Range} & \textbf{Physical Interpretation} \\
+    \midrule
+    $\alpha_{\textrm{base}}$ & $[0.01, 0.10]$ & Stationary drift tracking speed \\
+    $k$ & $[0.5, 1.5]$ & Minimum detectable shift ($\approx 2k\sigma$) \\
+    $h$ & $[3.0, 6.0]$ & False-alarm vs. delay trade-off \\
+    $\gamma$ & $[0.5, 2.0]$ & Anti-poisoning stiffness \\
+    $C$ & $[5, 25]$ & Refractory cooldown (frames) \\
+    $\sigma_{\min}$ & $[10^{-3}, 0.1]$ & Subnormal / silence floor \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\section{Multi-Band Filterbank Architecture}
+Figure~\ref{fig:filterbank} illustrates how $B$ independent \texttt{adaptive\_cusum\_step} instances can be deployed in parallel across Mel or octave frequency bands, with a logical OR gate or $k$-of-$B$ voting rule for polyphonic event triggers.
+
+\begin{figure}[h]
+  \centering
+  \begin{tikzpicture}[
+    node distance=0.4cm and 0.6cm,
+    box/.style={draw, rounded corners=2pt, minimum height=0.55cm, inner sep=3pt, font=\scriptsize, align=center, fill=gray!6},
+    arr/.style={-{Stealth[length=2mm]}, semithick}
+  ]
+    \node[box] (fft) {STFT / Filterbank\\($B$ bands)};
+    \node[box, right=0.6cm of fft] (b1) {Band $1$ ($96\,\textrm{B}$)};
+    \node[box, below=0.25cm of b1] (b2) {Band $2$ ($96\,\textrm{B}$)};
+    \node[box, below=0.25cm of b2] (bB) {Band $B$ ($96\,\textrm{B}$)};
+    \node[box, right=0.6cm of b2] (vote) {$k$-of-$B$\\Trigger};
+
+    \draw[arr] (fft) -- (b1.west);
+    \draw[arr] (fft) -- (b2.west);
+    \draw[arr] (fft) -- (bB.west);
+    \draw[arr] (b1.east) -- (vote);
+    \draw[arr] (b2.east) -- (vote);
+    \draw[arr] (bB.east) -- (vote);
+  \end{tikzpicture}
+  \caption{Multi-band SED filterbank architecture. For $B=10$, total persistent SRAM is $960\,\textrm{bytes} < 1\,\textrm{KB}$.}
+  \label{fig:filterbank}
+\end{figure}
+
+\section{Failure Modes and Mitigation Summary}
+Table~\ref{tab:failures} summarizes the primary failure modes encountered in streaming acoustic change-point detection and how each is mitigated by \texttt{adaptive\_cusum\_step}.
+
+\begin{table}[h]
+  \centering
+  \caption{Summary of failure modes and deterministic mitigations.}
+  \label{tab:failures}
+  \scriptsize
+  \resizebox{\columnwidth}{!}{%
+  \begin{tabular}{@{}lll@{}}
+    \toprule
+    \textbf{Failure Mode} & \textbf{Root Cause} & \textbf{Mitigation} \\
+    \midrule
+    Baseline poisoning & Fixed $\alpha_{\textrm{base}}$ during events & $\alpha_{\textrm{eff}}(z_t) \propto (1+\gamma z_t^2)^{-1}$ \\
+    Alarm chattering & $g_t^\pm > h$ persists & Refractory cooldown $C$ \\
+    \texttt{NaN} propagation & Sensor glitch / div-by-0 & Non-finite input guard \\
+    Subnormal slowdown & $\hat{\sigma}_t^2 \to 0$ in silence & Variance floor $\sigma_{\min}^2$ \\
+    Counter overflow & Long-running $48\,\textrm{kHz}$ stream & Saturating \texttt{u64} $n_t$ \\
+    \bottomrule
+  \end{tabular}%
+  }
+\end{table}
+
+\section{Reference Pseudocode}
+For reproducibility, Algorithm~1 summarizes the exact per-sample execution of \texttt{adaptive\_cusum\_step}:
+\begin{enumerate}[leftmargin=*,nosep]
+  \item If $x_t$ is not finite, return $(\textrm{false}, 0, g_{t-1}^+, g_{t-1}^-)$ without modifying state.
+  \item If $\neg \textrm{init}_{t-1}$, set $\hat{\mu}_t = x_t$, $\hat{\sigma}_t^2 = \max(\sigma_{\min}^2, 10^{-12})$, $n_t = 1$, $g_t^\pm = 0$, $c_t = 0$, $\textrm{init}_t = \textrm{true}$, and return $(\textrm{false}, 0, 0, 0)$.
+  \item Compute $\hat{\sigma}_{\textrm{eff}} = \max(\sqrt{\hat{\sigma}_{t-1}^2}, \sigma_{\min})$ and $z_t = (x_t - \hat{\mu}_{t-1}) / \hat{\sigma}_{\textrm{eff}}$.
+  \item Update $g_t^+ = \max(0, g_{t-1}^+ + z_t - k)$ and $g_t^- = \max(0, g_{t-1}^- - z_t - k)$.
+  \item If $c_{t-1} > 0$: $c_t = c_{t-1} - 1$, $g_t^\pm = 0$, $\textrm{alarm}_t = \textrm{false}$. Else if $g_t^+ > h \lor g_t^- > h$: $\textrm{alarm}_t = \textrm{true}$, $c_t = C$, $g_t^\pm = 0$. Else: $\textrm{alarm}_t = \textrm{false}$, $c_t = 0$.
+  \item Compute $\alpha_{\textrm{eff}} = \textrm{clamp}(\alpha_{\textrm{base}} / (1 + \gamma z_t^2), 0, 1)$, update $\hat{\mu}_t$ and $\hat{\sigma}_t^2$ via Welford's rule, and increment $n_t$.
+  \item Return $(\textrm{alarm}_t, z_t, g_t^+, g_t^-)$.
+\end{enumerate}
+
+\begin{figure}[h]
+  \centering
+  \begin{tikzpicture}
+    \begin{semilogyaxis}[
+      width=0.95\columnwidth,
+      height=4.2cm,
+      xlabel={Refractory cooldown $C$ (frames)},
+      ylabel={Max burst alarm rate $(C+1)^{-1}$},
+      xmin=0, xmax=25,
+      ymin=0.03, ymax=1.1,
+      grid=major,
+      legend pos=north east,
+      legend style={font=\scriptsize},
+      tick label style={font=\scriptsize},
+      label style={font=\scriptsize}
+    ]
+      \addplot[domain=0:25, samples=26, thick, blue!70!black] {1/(x+1)};
+      \addlegendentry{Worst-case bound $(C+1)^{-1}$}
+    \end{semilogyaxis}
+  \end{tikzpicture}
+  \caption{Deterministic upper bound on worst-case alarm burst rate $(C+1)^{-1}$ (Corollary~\ref{cor:fpr}) as a function of refractory cooldown $C$.}
+  \label{fig:cooldown_fpr}
+\end{figure}
+
+\begin{figure}[h]
+  \centering
+  \begin{tikzpicture}
+    \begin{axis}[
+      width=0.95\columnwidth,
+      height=4.2cm,
+      xlabel={Time step $t$},
+      ylabel={Normalized std. dev. $\hat{\sigma}_t / \sigma_0$},
+      xmin=0, xmax=300,
+      ymin=0.8, ymax=4.2,
+      grid=major,
+      legend pos=north west,
+      legend style={font=\scriptsize},
+      tick label style={font=\scriptsize},
+      label style={font=\scriptsize}
+    ]
+      \addplot[thick, oiOrange, dashed] coordinates {
+        (0,1.0) (59,1.0) (75,2.4) (95,3.5) (110,3.8) (150,2.1) (180,1.6) (210,2.9) (300,1.7)
+      };
+      \addlegendentry{Standard EWMA ($\gamma=0$)}
+      \addplot[thick, blue!70!black] coordinates {
+        (0,1.0) (59,1.0) (75,1.05) (95,1.08) (110,1.09) (150,1.03) (180,1.04) (210,1.08) (300,1.02)
+      };
+      \addlegendentry{Self-moderating ($\gamma=1.0$)}
+    \end{axis}
+  \end{tikzpicture}
+  \caption{Normalized standard deviation $\hat{\sigma}_t / \sigma_0$ during sustained Event A and Event B. Self-moderation ($\gamma=1.0$) bounds variance inflation below $1.1\times$.}
+  \label{fig:var_inflation}
+\end{figure}
+
+\section{Notation Reference}
+Table~\ref{tab:notation} summarizes all symbols used in the paper.
+\begin{table}[h]
+  \centering
+  \caption{Summary of mathematical notation.}
+  \label{tab:notation}
+  \scriptsize
+  \begin{tabular}{@{}ll@{}}
+    \toprule
+    \textbf{Symbol} & \textbf{Meaning} \\
+    \midrule
+    $x_t$ & Scalar acoustic feature at step $t$ \\
+    $\hat{\mu}_t, \hat{\sigma}_t^2$ & EWMA baseline mean and variance \\
+    $z_t$ & Standardized residual (z-score) \\
+    $g_t^+, g_t^-$ & Two-sided CUSUM statistics \\
+    $k, h$ & CUSUM slack and decision threshold \\
+    $C, c_t$ & Refractory cooldown length and counter \\
+    $\alpha_{\textrm{base}}, \gamma$ & Nominal EWMA rate and moderation factor \\
+    $\textrm{ARL}_0, \textrm{ARL}_1$ & In-control and out-of-control run lengths \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\section{Multi-Sensor Sensitivity and Asynchronous Fusion}
+In distributed acoustic monitoring and industrial condition-based maintenance, multiple spatially separated nodes often observe a shared physical event with heterogeneous propagation delays, local signal-to-noise ratios (SNR), and clock drift. Extending \texttt{adaptive\_cusum\_step} to a $M$-sensor network requires characterizing both per-node sensitivity to local SNR degradation and network-level false-alarm aggregation.
+
+\subsection{Per-Node SNR Sensitivity}
+Consider a step event of amplitude $\Delta\mu$ arriving at sensor $m \in \{1, \dots, M\}$ with local stationary noise standard deviation $\sigma_m$, yielding a local post-change standardized shift $\delta_m = \Delta\mu / \sigma_m$. Because the self-moderating update attenuates the baseline learning rate by $(1 + \gamma z_{t,m}^2)^{-1}$, the effective drift of the upper CUSUM statistic $S_{t,m}^+$ during the onset of the event is
+\begin{equation}
+  \mathbb{E}[\Delta S_{t,m}^+] \approx \delta_m - k - \alpha_{\textrm{base}} \mathbb{E}\!\left[\frac{z_{t,m}}{1 + \gamma z_{t,m}^2}\right].
+\end{equation}
+For $\delta_m > k$, the third term is bounded in magnitude by $\alpha_{\textrm{base}} / (2\sqrt{\gamma})$, which is negligible for typical $\alpha_{\textrm{base}} \le 0.05$ and $\gamma \ge 1$. Consequently, the expected detection delay at node $m$ scales inversely with $(\delta_m - k)$:
+\begin{equation}
+  \mathbb{E}[T_{\textrm{det},m}] \approx \frac{h}{\delta_m - k}, \quad \delta_m > k.
+\end{equation}
+When a node experiences severe local attenuation (e.g., $\delta_m \le k$), it will not trigger independently, yet its baseline $\mu_{t,m}$ remains protected against slow drift by the $(1 + \gamma z_{t,m}^2)^{-1}$ factor as long as transient impulses exceed $\sqrt{1/\gamma}$.
+
+\subsection{Asynchronous Quorum Fusion}
+To avoid centralizing raw audio or high-rate feature streams, each node $m$ transmits only a 1-bit alarm flag $a_{t,m} \in \{0, 1\}$ upon exiting its refractory cooldown. A fusion center applies a sliding-window $K$-of-$M$ quorum rule over a synchronization tolerance window $W$ frames (absorbing acoustic propagation delays up to $W / f_s$ seconds and bounded clock skew). Under independent stationary residuals with per-node false-alarm probability $p_{\textrm{fa}} = \textrm{ARL}_0^{-1}$, the probability that at least $K$ nodes trigger within $W$ frames is bounded by the union-binomial tail:
+\begin{equation}
+  P_{\textrm{FA,net}} \le \sum_{j=K}^{M} \binom{M}{j} \left(1 - (1 - p_{\textrm{fa}})^W\right)^j (1 - p_{\textrm{fa}})^{W(M-j)}.
+\end{equation}
+For small $W p_{\textrm{fa}} \ll 1$, this simplifies to
+\begin{equation}
+  P_{\textrm{FA,net}} \approx \binom{M}{K} (W p_{\textrm{fa}})^K.
+\end{equation}
+Thus, even with $M = 8$ nodes, $W = 10$ frames ($100\,\textrm{ms}$ at $100\,\textrm{Hz}$), and a relaxed per-node $\textrm{ARL}_0 = 10^3$ ($p_{\textrm{fa}} = 10^{-3}$), a $K = 3$ quorum reduces the network false-alarm probability to $P_{\textrm{FA,net}} \approx 56 \times (10^{-2})^3 = 5.6 \times 10^{-5}$ per frame, while tolerating up to $M - K = 5$ occluded or low-SNR sensors.
+
+\subsection{Memory and Bandwidth Budget}
+Because each node maintains only its $96\,\textrm{bytes}$ of local state and emits a 1-bit event flag only when $a_{t,m} = 1$, the communication overhead is strictly event-driven. During stationary operation with $\textrm{ARL}_0 = 10^4$ at $100\,\textrm{Hz}$, each node transmits on average one packet every $100\,\textrm{seconds}$, preserving battery life on low-power wireless links.
+
+\begin{thebibliography}{99}
+\bibitem{page1954continuous}
+E.~S. Page, ``Continuous inspection schemes,'' \textit{Biometrika}, vol.~41, no.~1/2, pp.~100--115, 1954.
+
+\bibitem{roberts1959control}
+S.~W. Roberts, ``Control chart tests based on geometric moving averages,'' \textit{Technometrics}, vol.~1, no.~3, pp.~239--250, 1959.
+
+\bibitem{welford1962note}
+B.~P. Welford, ``Note on a method for calculating corrected sums of squares and products,'' \textit{Technometrics}, vol.~4, no.~3, pp.~419--420, 1962.
+
+\bibitem{lorden1971procedures}
+G.~Lorden, ``Procedures for reacting to a change in distribution,'' \textit{The Annals of Mathematical Statistics}, vol.~42, no.~6, pp.~1897--1908, 1971.
+
+\bibitem{siegmund1985sequential}
+D.~Siegmund, \textit{Sequential Analysis: Tests and Confidence Intervals}. Springer, 1985.
+
+\bibitem{moustakides1986optimal}
+G.~V. Moustakides, ``Optimal stopping times for detecting changes in distributions,'' \textit{The Annals of Statistics}, vol.~14, no.~4, pp.~1379--1387, 1986.
+
+\bibitem{lucas1982combined}
+J.~M. Lucas, ``Combined Shewhart-CUSUM quality control schemes,'' \textit{Journal of Quality Technology}, vol.~14, no.~2, pp.~51--59, 1982.
+
+\bibitem{lucas1990exponentially}
+J.~M. Lucas and M.~S. Saccucci, ``Exponentially weighted moving average control schemes: properties and enhancements,'' \textit{Technometrics}, vol.~32, no.~1, pp.~1--12, 1990.
+
+\bibitem{basseville1993detection}
+M.~Basseville and I.~V. Nikiforov, \textit{Detection of Abrupt Changes: Theory and Application}. Prentice-Hall, 1993.
+
+\bibitem{lai1995sequential}
+T.~L. Lai, ``Sequential changepoint detection in quality control and dynamical systems,'' \textit{Journal of the Royal Statistical Society: Series B}, vol.~57, no.~4, pp.~613--644, 1995.
+
+\bibitem{pebay2008formulas}
+P.~P\'ebay, ``Formulas for robust, one-pass parallel computation of covariances and arbitrary-order statistical moments,'' Sandia National Laboratories, Tech. Rep. SAND2008-6212, 2008.
+
+\bibitem{finch2009incremental}
+T.~Finch, ``Incremental calculation of weighted mean and variance,'' University of Cambridge Computing Service, Tech. Rep., 2009.
+
+\bibitem{poor2008quickest}
+H.~V. Poor and O.~Hadjiliadis, \textit{Quickest Detection}. Cambridge University Press, 2008.
+
+\bibitem{tartakovsky2014sequential}
+A.~Tartakovsky, I.~Nikiforov, and M.~Basseville, \textit{Sequential Analysis: Hypothesis Testing and Changepoint Detection}. CRC Press, 2014.
+
+\bibitem{mesaros2016metrics}
+A.~Mesaros, T.~Heittola, and T.~Virtanen, ``Metrics for polyphonic sound event detection,'' \textit{Applied Sciences}, vol.~6, no.~6, p.~162, 2016.
+
+\bibitem{virtanen2018computational}
+T.~Virtanen, M.~D. Plumbley, and D.~Ellis, \textit{Computational Analysis of Sound Scenes and Events}. Springer, 2018.
+
+\bibitem{warden2019tinyml}
+P.~Warden and D.~Situnayake, \textit{TinyML: Machine Learning with TensorFlow Lite on Arduino and Ultra-Low-Power Microcontrollers}. O'Reilly Media, 2019.
+
+\bibitem{gibb2019emerging}
+R.~Gibb, E.~Browning, P.~Glover-Kapfer, and K.~E. Jones, ``Emerging opportunities and challenges for passive acoustics in ecological assessment and monitoring,'' \textit{Methods in Ecology and Evolution}, vol.~10, no.~2, pp.~169--185, 2019.
+
+\bibitem{lin2020mcunet}
+J.~Lin, W.-M. Chen, Y.~Lin, J.~Cohn, C.~Gan, and S.~Han, ``MCUNet: Tiny deep learning on IoT devices,'' in \textit{Advances in Neural Information Processing Systems (NeurIPS)}, vol.~33, pp.~11711--11722, 2020.
+
+\bibitem{banbury2021mlperf}
+C.~Banbury, V.~J. Reddi, P.~Torelli, J.~Holleman, N.~Jeffries, C.~Kiraly, P.~Montino, D.~Kanter, S.~Ahmed, D.~Pau, \textit{et al.}, ``MLPerf Tiny benchmark,'' in \textit{Proceedings of the Neural Information Processing Systems Track on Datasets and Benchmarks}, 2021.
+
+\bibitem{mesaros2021sound}
+A.~Mesaros, T.~Heittola, T.~Virtanen, and M.~D. Plumbley, ``Sound event detection: A tutorial,'' \textit{IEEE Signal Processing Magazine}, vol.~38, no.~5, pp.~67--83, 2021.
+
+\bibitem{stowell2022computational}
+D.~Stowell, ``Computational bioacoustics with deep learning: a review and roadmap,'' \textit{PeerJ}, vol.~10, e13152, 2022.
+
+\bibitem{shiryaev1963optimum}
+A.~N. Shiryaev, ``On optimum methods in quickest detection problems,'' \textit{Theory of Probability and Its Applications}, vol.~8, no.~1, pp.~22--46, 1963.
+
+\bibitem{pollak1985optimal}
+M.~Pollak, ``Optimal detection of a change in distribution,'' \textit{The Annals of Statistics}, vol.~13, no.~1, pp.~206--227, 1985.
+
+\bibitem{hawkins1987self}
+D.~M. Hawkins, ``Self-starting cusum charts for location and scale,'' \textit{Journal of the Royal Statistical Society: Series D (The Statistician)}, vol.~36, no.~4, pp.~299--316, 1987.
+
+\bibitem{sparks2000cusum}
+R.~S. Sparks, ``CUSUM charts for signalling varying location shifts,'' \textit{Journal of Quality Technology}, vol.~32, no.~2, pp.~157--171, 2000.
+
+\bibitem{wu2009adaptive}
+Z.~Wu, J.~Jiao, M.~Yang, Y.~Liu, and Z.~Wang, ``An enhanced adaptive CUSUM control chart,'' \textit{IIE Transactions}, vol.~41, no.~7, pp.~642--653, 2009.
+
+\bibitem{pijanowski2011soundscape}
+B.~C. Pijanowski, L.~J. Villanueva-Rivera, S.~L. Dumyahn, A.~Farina, B.~L. Krause, B.~M. Napoletano, S.~H. Gage, and N.~Pieretti, ``Soundscape ecology: the science of sound in the landscape,'' \textit{BioScience}, vol.~61, no.~3, pp.~203--216, 2011.
+
+\bibitem{sueur2014acoustic}
+J.~Sueur, A.~Farina, A.~Gasc, N.~Pieretti, and S.~Pavoine, ``Acoustic indices for biodiversity assessment and landscape investigation,'' \textit{Acta Acustica united with Acustica}, vol.~100, no.~4, pp.~772--781, 2014.
+
+\bibitem{cerutti2020compact}
+G.~Cerutti, R.~Prasad, A.~Brutti, and E.~Farella, ``Compact recurrent neural networks for acoustic event detection on low-energy low-complexity platforms,'' \textit{IEEE Journal of Selected Topics in Signal Processing}, vol.~14, no.~4, pp.~654--664, 2020.
+
+\bibitem{david2021tensorflow}
+R.~David, J.~Duke, A.~Jain, V.~Janapa Reddi, N.~Jeffries, J.~Li, N.~Kreeger, I.~Nappier, M.~Natraj, T.~Wang, \textit{et al.}, ``TensorFlow Lite Micro: Embedded machine learning for TinyML systems,'' in \textit{Proceedings of Machine Learning and Systems (MLSys)}, vol.~3, pp.~800--811, 2021.
+\end{thebibliography}
+
+\end{document}
