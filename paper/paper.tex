@@ -73,11 +73,11 @@ To address these issues simultaneously within a sub-kilobyte memory envelope, we
 \end{enumerate}
 
 \section{Related Work}
-Sequential change-point detection has been extensively studied since Page's seminal formulation of the CUSUM chart \cite{page1954continuous}. Shiryaev \cite{shiryaev1963optimum} formulated the Bayesian quickest detection problem, while Lorden \cite{lorden1971procedures} established the asymptotic minimax optimality of CUSUM for minimizing worst-case detection delay subject to a false-alarm constraint, Pollak \cite{pollak1985optimal} analyzed Shiryaev-Roberts procedures under minimax criteria, and Moustakides \cite{moustakides1986optimal} proved the exact optimality of CUSUM. Comprehensive treatments of parametric and non-parametric sequential detectors are provided by Basseville and Nikiforov \cite{basseville1993detection}, Siegmund \cite{siegmund1985sequential}, Poor and Hadjiliadis \cite{poor2008quickest}, and Tartakovsky et al. \cite{tartakovsky2014sequential}. Lai \cite{lai1995sequential} analyzed generalized likelihood ratio and adaptive sequential schemes when post-change parameters are unknown.
+Sequential change-point detection has been extensively studied since Page's seminal formulation of the CUSUM chart \cite{page1954continuous}. Shiryaev \cite{shiryaev1963optimum} formulated the Bayesian quickest detection problem, while Lorden \cite{lorden1971procedures} established the asymptotic minimax optimality of CUSUM for minimizing worst-case detection delay subject to a false-alarm constraint, Pollak \cite{pollak1985optimal} analyzed Shiryaev-Roberts procedures under minimax criteria, and Moustakides \cite{moustakides1986optimal} proved the exact optimality of CUSUM. Comprehensive treatments of parametric and non-parametric sequential detectors are provided by Basseville and Nikiforov \cite{basseville1993detection}, Siegmund \cite{siegmund1985sequential}, Poor and Hadjiliadis \cite{poor2008quickest}, Tartakovsky et al. \cite{tartakovsky2014sequential}, and Montgomery \cite{montgomery2020introduction}. Lai \cite{lai1995sequential} analyzed generalized likelihood ratio and adaptive sequential schemes when post-change parameters are unknown.
 
-In industrial quality control, Roberts \cite{roberts1959control} introduced the EWMA chart, which was later combined with CUSUM schemes to handle unknown or slowly drifting baselines \cite{lucas1990exponentially}, while Lucas \cite{lucas1982combined} coupled Shewhart limits with CUSUM to accelerate the detection of large, abrupt shifts without sacrificing sensitivity to small drifts. Self-starting CUSUM charts \cite{hawkins1987self} and adaptive CUSUM variants that dynamically tune reference parameters \cite{sparks2000cusum,wu2009adaptive} further address unknown baseline distributions. Online computation of mean and variance without storing historical buffers dates back to Welford's single-pass algorithm \cite{welford1962note}, with exponentially weighted variants analyzed by Finch \cite{finch2009incremental} and P\'ebay \cite{pebay2008formulas}. These incremental estimators are essential for streaming DSP because they avoid $O(W)$ sliding-window buffers, which would violate strict RAM budgets on embedded targets.
+In industrial quality control, Roberts \cite{roberts1959control} introduced the EWMA chart, whose run-length properties were further characterized by Crowder \cite{crowder1987average} and combined with CUSUM schemes to handle unknown or slowly drifting baselines \cite{lucas1990exponentially}, while Lucas \cite{lucas1982combined} coupled Shewhart limits with CUSUM and Crosier \cite{crosier1986new} proposed fast-initial-response two-sided CUSUM schemes to accelerate detection without sacrificing sensitivity to small drifts. Multivariate extensions \cite{woodall1985use}, self-starting CUSUM charts \cite{hawkins1987self}, and adaptive CUSUM variants that dynamically tune reference parameters \cite{sparks2000cusum,wu2009adaptive} further address unknown baseline distributions. Online computation of mean and variance without storing historical buffers dates back to Welford's single-pass algorithm \cite{welford1962note}, with exponentially weighted variants analyzed by Finch \cite{finch2009incremental} and P\'ebay \cite{pebay2008formulas}. These incremental estimators are essential for streaming DSP because they avoid $O(W)$ sliding-window buffers, which would violate strict RAM budgets on embedded targets.
 
-In Sound Event Detection (SED), soundscape ecology, and passive acoustic monitoring (PAM), adaptive thresholding and background modeling are widely used to separate foreground acoustic events from varying noise floors \cite{pijanowski2011soundscape,sueur2014acoustic,mesaros2016metrics,mesaros2021sound,gibb2019emerging}. Classical approaches include median filtering, percentile-based noise floor tracking, and Gaussian mixture models \cite{virtanen2018computational}. While deep neural networks dominate benchmark leaderboards in urban SED and computational bioacoustics \cite{stowell2022computational}, lightweight statistical front-ends remain critical as always-on wake-up triggers or pre-filters in hierarchical low-power edge-audio pipelines \cite{warden2019tinyml,lin2020mcunet,cerutti2020compact,banbury2021mlperf,david2021tensorflow}. Our work differs from sliding-window adaptive thresholders by maintaining a strictly $O(1)$ memory footprint ($< 1\,\textrm{KB}$) while mathematically bounding the influence of outliers on the reference statistics.
+In Sound Event Detection (SED), soundscape ecology, and passive acoustic monitoring (PAM), adaptive thresholding and background modeling are widely used to separate foreground acoustic events from varying noise floors \cite{boelman2007multi,pijanowski2011soundscape,kasten2012remote,aide2013real,sueur2014acoustic,mesaros2016metrics,mesaros2021sound,gibb2019emerging}. Classical approaches include median filtering, percentile-based noise floor tracking, Gaussian mixture models \cite{virtanen2018computational}, and trainable front-ends such as per-channel energy normalization (PCEN) \cite{wang2017trainable,lostanlen2018per}. While deep neural networks trained on large-scale datasets \cite{salamon2014dataset,gemmeke2017audio,turpault2019sound} dominate benchmark leaderboards in urban SED and computational bioacoustics \cite{cakir2017convolutional,stowell2022computational}, lightweight statistical front-ends remain critical as always-on wake-up triggers or pre-filters in hierarchical low-power edge-audio pipelines \cite{warden2019tinyml,lin2020mcunet,lin2021mcunetv2,cerutti2020compact,banbury2021mlperf,david2021tensorflow,saha2022machine}. Our work differs from sliding-window adaptive thresholders by maintaining a strictly $O(1)$ memory footprint ($< 1\,\textrm{KB}$) while mathematically bounding the influence of outliers on the reference statistics.
 
 \section{Algorithmic Formulation}
 Let $\{x_t\}_{t \ge 1}$ denote a real-valued scalar feature stream (e.g., log-frame energy, spectral flux, or an anomaly score). At each step $t$, the detector maintains an internal state
@@ -672,7 +672,7 @@ Thus, even with $M = 8$ nodes, $W = 10$ frames ($100\,\textrm{ms}$ at $100\,\tex
 \subsection{Memory and Bandwidth Budget}
 Because each node maintains only its $96\,\textrm{bytes}$ of local state and emits a 1-bit event flag only when $a_{t,m} = 1$, the communication overhead is strictly event-driven. During stationary operation with $\textrm{ARL}_0 = 10^4$ at $100\,\textrm{Hz}$, each node transmits on average one packet every $100\,\textrm{seconds}$, preserving battery life on low-power wireless links.
 
-{\footnotesize
+{\scriptsize
 \begin{thebibliography}{99}
 \bibitem{page1954continuous}
 E.~S. Page, ``Continuous inspection schemes,'' \textit{Biometrika}, vol.~41, no.~1/2, pp.~100--115, 1954.
@@ -766,6 +766,51 @@ G.~Cerutti, R.~Prasad, A.~Brutti, and E.~Farella, ``Compact recurrent neural net
 
 \bibitem{david2021tensorflow}
 R.~David, J.~Duke, A.~Jain, V.~Janapa Reddi, N.~Jeffries, J.~Li, N.~Kreeger, I.~Nappier, M.~Natraj, T.~Wang, \textit{et al.}, ``TensorFlow Lite Micro: Embedded machine learning for TinyML systems,'' in \textit{Proceedings of Machine Learning and Systems (MLSys)}, vol.~3, pp.~800--811, 2021.
+
+\bibitem{montgomery2020introduction}
+D.~C. Montgomery, \textit{Introduction to Statistical Quality Control}, 8th~ed. Wiley, 2020.
+
+\bibitem{woodall1985use}
+W.~H. Woodall and M.~M. Ncube, ``Multivariate CUSUM quality-control procedures,'' \textit{Technometrics}, vol.~27, no.~3, pp.~285--292, 1985.
+
+\bibitem{crowder1987average}
+S.~V. Crowder, ``A simple method for studying run-length distributions of exponentially weighted moving average charts,'' \textit{Technometrics}, vol.~29, no.~4, pp.~401--407, 1987.
+
+\bibitem{crosier1986new}
+R.~B. Crosier, ``A new two-sided cumulative sum quality control scheme,'' \textit{Technometrics}, vol.~28, no.~3, pp.~187--194, 1986.
+
+\bibitem{lostanlen2018per}
+V.~Lostanlen, J.~Salamon, M.~Cartwright, B.~McFee, A.~Farnsworth, S.~Kelling, and J.~P. Bello, ``Per-channel energy normalization: Why and how,'' \textit{IEEE Signal Processing Letters}, vol.~26, no.~1, pp.~39--43, 2019.
+
+\bibitem{wang2017trainable}
+Y.~Wang, P.~Getreuer, T.~Hughes, R.~F. Lyon, and R.~A. Saurous, ``Trainable frontend for robust and far-field keyword spotting,'' in \textit{Proceedings of IEEE International Conference on Acoustics, Speech and Signal Processing (ICASSP)}, pp.~5670--5674, 2017.
+
+\bibitem{cakir2017convolutional}
+E.~\c{C}ak{\i}r, G.~Parascandolo, T.~Heittola, H.~Huttunen, and T.~Virtanen, ``Convolutional recurrent neural networks for polyphonic sound event detection,'' \textit{IEEE/ACM Transactions on Audio, Speech, and Language Processing}, vol.~25, no.~6, pp.~1291--1303, 2017.
+
+\bibitem{turpault2019sound}
+N.~Turpault, R.~Serizel, A.~P. Shah, and J.~Salamon, ``Sound event detection in domestic environments with weakly labeled data and soundscape synthesis,'' in \textit{Proceedings of the Detection and Classification of Acoustic Scenes and Events (DCASE) Workshop}, pp.~253--257, 2019.
+
+\bibitem{salamon2014dataset}
+J.~Salamon, C.~Jacoby, and J.~P. Bello, ``A dataset and taxonomy for urban sound research,'' in \textit{Proceedings of the 22nd ACM International Conference on Multimedia}, pp.~1041--1044, 2014.
+
+\bibitem{gemmeke2017audio}
+J.~F. Gemmeke, D.~P.~W. Ellis, D.~Freedman, A.~Jansen, W.~Lawrence, R.~C. Moore, M.~Plakal, and M.~Ritter, ``Audio Set: An ontology and human-labeled dataset for audio events,'' in \textit{Proceedings of IEEE International Conference on Acoustics, Speech and Signal Processing (ICASSP)}, pp.~776--780, 2017.
+
+\bibitem{boelman2007multi}
+N.~T. Boelman, G.~P. Asner, P.~J. Hart, and R.~E. Martin, ``Multi-trophic invasion resistance in Hawaii: bioacoustics, field surveys, and airborne remote sensing,'' \textit{Ecological Applications}, vol.~17, no.~8, pp.~2137--2144, 2007.
+
+\bibitem{kasten2012remote}
+E.~P. Kasten, S.~H. Gage, J.~Fox, and W.~Joo, ``The remote environmental assessment laboratory's acoustic library: An archive for studying soundscape ecology,'' \textit{Ecological Informatics}, vol.~12, pp.~50--67, 2012.
+
+\bibitem{aide2013real}
+T.~M. Aide, C.~Corrada-Bravo, M.~Campos-Cerqueira, C.~Milan, G.~Vega, and R.~Alvarez, ``Real-time bioacoustics monitoring and automated species identification,'' \textit{PeerJ}, vol.~1, e103, 2013.
+
+\bibitem{lin2021mcunetv2}
+J.~Lin, W.-M. Chen, H.~Cai, C.~Gan, and S.~Han, ``MCUNetV2: Memory-efficient patch-based inference for tiny deep learning,'' in \textit{Advances in Neural Information Processing Systems (NeurIPS)}, vol.~34, pp.~2346--2358, 2021.
+
+\bibitem{saha2022machine}
+S.~S. Saha, S.~S. Sandha, and M.~Srivastava, ``Machine learning for microcontroller-class hardware: A review,'' \textit{IEEE Sensors Journal}, vol.~22, no.~22, pp.~21362--21390, 2022.
 \end{thebibliography}
 }
 
